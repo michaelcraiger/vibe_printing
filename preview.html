@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Preview: __TITLE__</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #23272b; color: #eef0f1; font: 15px/1.4 system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  header, footer { position: fixed; left: 0; right: 0; padding: 14px 18px; pointer-events: none; }
+  footer { bottom: 0; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  h1 { font-size: 17px; margin: 0; overflow-wrap: anywhere; }
+  p { margin: 2px 0 0; color: #b9c0c5; }
+  footer p { margin: 0 0 0 6px; }
+  button { pointer-events: auto; font: inherit; color: inherit; background: #3a4147; border: 1px solid #59626a; border-radius: 6px; padding: 7px 14px; cursor: pointer; }
+  button:hover { background: #4a535a; }
+  button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<header><h1>__TITLE__</h1><p id="info"></p></header>
+<footer>
+  <button data-turn="0">Front</button><button data-turn="90">Right</button>
+  <button data-turn="180">Back</button><button data-turn="270">Left</button>
+  <p>Drag to turn, scroll or pinch to zoom. Nothing prints until you answer in the terminal.</p>
+</footer>
+<script id="mesh" type="application/json">__MESH__</script>
+<script>
+const mesh = JSON.parse(document.getElementById("mesh").textContent);
+const info = document.getElementById("info");
+const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
+const points = new Float32Array(bytes(mesh.points)), faces = new Uint32Array(bytes(mesh.faces));
+const [width, depth, height] = mesh.size;
+info.textContent = `${width.toFixed(0)} × ${depth.toFixed(0)} × ${height.toFixed(0)} mm, on a ${mesh.plate} mm plate (grid squares are 20 mm)`;
+
+// Smooth normals: add up each face's normal at its corners. Longer = bigger face = more say.
+const normals = new Float32Array(points.length);
+for (let i = 0; i < faces.length; i += 3) {
+  const [a, b, c] = [faces[i] * 3, faces[i + 1] * 3, faces[i + 2] * 3];
+  const u = [0, 1, 2].map(k => points[b + k] - points[a + k]), v = [0, 1, 2].map(k => points[c + k] - points[a + k]);
+  const n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+  for (const p of [a, b, c]) for (let k = 0; k < 3; k++) normals[p + k] += n[k];
+}
+
+const half = mesh.plate / 2, grid = [];
+for (let x = -half; x < half; x += 20) grid.push(x, -half, 0, x, half, 0, -half, x, 0, half, x, 0);
+grid.push(half, -half, 0, half, half, 0, -half, half, 0, half, half, 0);
+
+const canvas = document.getElementById("view"), gl = canvas.getContext("webgl2", { antialias: true });
+if (!gl) info.textContent = "This browser can't show 3D. Open the _ready.stl file in OrcaSlicer instead.";
+else start();
+
+function start() {
+  const program = gl.createProgram();
+  const add = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, "#version 300 es\nprecision highp float;\n" + source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program, shader);
+  };
+  // The camera orbits a point halfway up the bust. Light comes from over its shoulder.
+  add(gl.VERTEX_SHADER, `
+    layout(location=0) in vec3 p; layout(location=1) in vec3 n;
+    uniform vec2 turn; uniform float dist, middle, aspect; out vec3 normal;
+    vec3 view(vec3 v) {
+      float c = cos(turn.x), s = sin(turn.x), d = cos(turn.y), e = sin(turn.y);
+      v = vec3(c * v.x + s * v.y, -s * v.x + c * v.y, v.z);
+      return vec3(v.x, d * v.z + e * v.y, e * v.z - d * v.y);
+    }
+    void main() {
+      vec3 q = view(p - vec3(0, 0, middle)); q.z -= dist; normal = view(n);
+      float f = 3.0, near = dist * 0.05, far = dist * 10.0;
+      gl_Position = vec4(q.x * f / max(aspect, 1.0), q.y * f * min(aspect, 1.0), (-q.z * (far + near) - 2.0 * far * near) / (far - near), -q.z);
+    }`);
+  add(gl.FRAGMENT_SHADER, `
+    in vec3 normal; uniform bool lines; out vec4 color;
+    void main() {
+      if (lines) { color = vec4(0.36, 0.40, 0.43, 1); return; }
+      vec3 n = normalize(normal);
+      float key = max(dot(n, normalize(vec3(-0.6, 0.7, 0.6))), 0.0), fill = max(dot(n, normalize(vec3(0.8, 0.1, 0.5))), 0.0);
+      color = vec4(vec3(0.93, 0.90, 0.85) * (0.16 + 0.72 * key + 0.20 * fill), 1);
+    }`);
+  gl.linkProgram(program); gl.useProgram(program); gl.enable(gl.DEPTH_TEST);
+  const at = Object.fromEntries(["turn", "dist", "middle", "aspect", "lines"].map(n => [n, gl.getUniformLocation(program, n)]));
+  const shape = (...arrays) => {
+    const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+    arrays.forEach((data, slot) => {
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(slot); gl.vertexAttribPointer(slot, 3, gl.FLOAT, false, 0, 0);
+    });
+    return vao;
+  };
+  const bust = shape(points, normals);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, faces, gl.STATIC_DRAW);
+  const plate = shape(new Float32Array(grid));
+
+  const fit = Math.hypot(width, depth, height) * 2.1;
+  let turn = 0, tilt = 0.12, dist = fit, queued = false;
+  const draw = () => {
+    queued = false;
+    const scale = window.devicePixelRatio || 1;
+    canvas.width = canvas.clientWidth * scale; canvas.height = canvas.clientHeight * scale;
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0.137, 0.153, 0.169, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.uniform2f(at.turn, turn, tilt); gl.uniform1f(at.dist, dist); gl.uniform1f(at.middle, height / 2);
+    gl.uniform1f(at.aspect, canvas.width / canvas.height);
+    gl.uniform1i(at.lines, 1); gl.bindVertexArray(plate); gl.drawArrays(gl.LINES, 0, grid.length / 3);
+    gl.uniform1i(at.lines, 0); gl.bindVertexArray(bust); gl.drawElements(gl.TRIANGLES, faces.length, gl.UNSIGNED_INT, 0);
+  };
+  const redraw = () => { if (!queued) { queued = true; requestAnimationFrame(draw); } };
+  const zoom = by => { dist = Math.min(Math.max(dist * by, fit * 0.3), fit * 4); redraw(); };
+
+  const fingers = new Map();
+  const spread = () => { const [a, b] = [...fingers.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+  canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, { x: e.clientX, y: e.clientY }); };
+  canvas.onpointerup = canvas.onpointercancel = e => fingers.delete(e.pointerId);
+  canvas.onpointermove = e => {
+    const last = fingers.get(e.pointerId); if (!last) return;
+    const before = fingers.size === 2 && spread();
+    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (before) return zoom(before / Math.max(spread(), 1));
+    turn += (e.clientX - last.x) * 0.01;
+    tilt = Math.min(Math.max(tilt + (e.clientY - last.y) * 0.01, -0.5), 1.5); redraw();
+  };
+  canvas.addEventListener("wheel", e => { e.preventDefault(); zoom(Math.exp(e.deltaY * 0.001)); }, { passive: false });
+  for (const button of document.querySelectorAll("button"))
+    button.onclick = () => { turn = -button.dataset.turn * Math.PI / 180; tilt = 0.12; dist = fit; redraw(); };
+  window.addEventListener("resize", redraw); draw();
+}
+</script>
+</body>
+</html>

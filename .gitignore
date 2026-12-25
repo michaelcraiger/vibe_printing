@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+.pytest_cache/
+
+# Printer access code
+.bust2bambu.json
+
+# People's faces, and files made from them
+*_print/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.stl
+*.glb
+*.obj
+*.ply
+*.3mf
+!docs/*.png
