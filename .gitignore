@@ -1,8 +1,10 @@
 .venv/
+.orca/
 __pycache__/
 .pytest_cache/
 
 # Printer access code
+.vibe_printing.json
 .bust2bambu.json
 
 # People's faces, and files made from them
@@ -11,9 +13,13 @@ __pycache__/
 *.jpeg
 *.png
 *.webp
+*.heic
+*.tif
+*.tiff
 *.stl
 *.glb
 *.obj
 *.ply
 *.3mf
+.*_draft.*
 !docs/*.png

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Run the tool with the Python that install.py set up:  ./vibe "a hook for my headphones"
+here=$(cd "$(dirname "$0")" && pwd)
+if [ ! -x "$here/.venv/bin/python" ]; then
+  echo "Not installed yet. Run: python3 \"$here/install.py\""
+  exit 1
+fi
+exec "$here/.venv/bin/python" "$here/vibe_printing.py" "$@"
