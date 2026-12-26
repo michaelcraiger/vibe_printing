@@ -144,3 +144,8 @@ doesn't cover the UK, EU or South Korea. Without a server, make the bust in
 .venv/bin/pip install pytest
 .venv/bin/python -m pytest
 ```
+
+## Licence
+
+[MIT](LICENSE). The ground plan in `designs/castle_leslie.scad` is based on data © OpenStreetMap
+contributors, under the [ODbL](https://www.openstreetmap.org/copyright).
