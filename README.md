@@ -21,16 +21,6 @@ work too.
 
 The rest of this page is for using it from the terminal.
 
-## Before you rely on it
-
-This has made **one real print so far**, on an A1: a small model of Castle Leslie
-(`designs/castle_leslie.scad`). The other printers have only been simulated. Of the AIs, only Claude has
-been tested. Stay with the printer for your first print, and be ready to stop it.
-
-Designs are only checked for size, loose pieces and mistakes in the code, not for strength or whether
-they fit your real object. Check the sizes, and don't rely on a print for anything that could hurt someone
-if it broke.
-
 ## Set up
 
 You need Python 3.10 or newer, on a computer on the same network as the printer.
@@ -147,5 +137,4 @@ doesn't cover the UK, EU or South Korea. Without a server, make the bust in
 
 ## Licence
 
-[MIT](LICENSE). The ground plan in `designs/castle_leslie.scad` is based on data © OpenStreetMap
-contributors, under the [ODbL](https://www.openstreetmap.org/copyright).
+[MIT](LICENSE)
