@@ -2,9 +2,11 @@
 """Install what vibe_printing needs: Python packages (in .venv, next to this file) and two apps."""
 
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import venv
 from pathlib import Path
 
@@ -20,6 +22,24 @@ APPS = {  # name -> how to install it on each system, and where to download it b
         "page": "https://openscad.org/downloads.html#snapshots",
     },
 }
+
+
+def fetch_presets(slicer):
+    """Download the printer presets that match this OrcaSlicer, which packs its own into one unreadable file."""
+    about = subprocess.run([slicer, "--help"], capture_output=True, text=True, check=False).stdout
+    version = re.search(r"OrcaSlicer-(\d+\.\d+\.\d+)", about)
+    if not version or not shutil.which("git"):
+        return
+    print(f"Downloading the Bambu presets for OrcaSlicer {version[1]}...")
+    with tempfile.TemporaryDirectory() as folder:
+        clone = ["git", "clone", "--quiet", "--depth=1", "--filter=blob:none", "--sparse", "-c", "advice.detachedHead=false"]
+        source = ["--branch", f"v{version[1]}", "https://github.com/OrcaSlicer/OrcaSlicer", folder]
+        pick = ["git", "-C", folder, "sparse-checkout", "set", "resources/profiles/BBL"]
+        if any(subprocess.run(command, check=False).returncode for command in (clone + source, pick)):
+            return
+        profiles = Path(folder) / "resources/profiles"
+        shutil.copytree(profiles / "BBL", HERE / ".orca/BBL", dirs_exist_ok=True)
+        shutil.copy(profiles / "BBL.json", HERE / ".orca/BBL.json")
 
 
 def main():
@@ -42,10 +62,17 @@ def main():
         except YeetError as e:
             return str(e)
 
-    checks = {"OrcaSlicer": lambda: find_profiles(find_slicer()), "OpenSCAD": find_openscad}
+    def ready_slicer():
+        slicer = find_slicer()
+        if problem(lambda: find_profiles(slicer)):
+            fetch_presets(slicer)
+        find_profiles(slicer)
+
+    checks = {"OrcaSlicer": ready_slicer, "OpenSCAD": find_openscad}
+    finders = {"OrcaSlicer": find_slicer, "OpenSCAD": find_openscad}
     for name, check in checks.items():
         command = APPS[name].get(sys.platform)
-        if problem(check) and command and shutil.which(command[0]):
+        if problem(finders[name]) and command and shutil.which(command[0]):
             print("Not found, installing it with:", " ".join(command))
             subprocess.run(command, check=False)
         if left := problem(check):

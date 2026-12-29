@@ -28,6 +28,7 @@ import ftplib
 import getpass
 import hashlib
 import html
+import http.client
 import json
 import os
 import queue
@@ -58,8 +59,8 @@ PHOTO_TYPES = {".jpg", ".jpeg", ".png", ".webp"}
 SCAN_TYPES = {".jpg", ".jpeg", ".png", ".heic", ".tif", ".tiff"}
 MIN_SCAN_PHOTOS = 20
 MODEL_TYPES = {".stl", ".glb", ".obj", ".ply"}
-# Each of these reads the question from its input and prints the answer. They get no tools: the only
-# thing they can do is write a design.
+# Each of these reads the question from its input and prints the answer. Claude gets no tools and Codex
+# can't change anything; Gemini CLI has no equivalent option, so it runs with its own settings.
 AIS = {
     "claude": ["claude", "-p", "--tools", "", "--strict-mcp-config", "--no-session-persistence"],
     "codex": ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"],
@@ -277,7 +278,9 @@ def read_reply(reply):
 
 def check_code(code):
     # OpenSCAD can read other files on the computer. A design from an AI never needs to.
-    plain = re.sub(r'"(\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', '""', code, flags=re.S)
+    plain = re.sub(
+        r'"(\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', lambda m: '""' if m[0][0] == '"' else " ", code, flags=re.S
+    )
     if re.search(r"\b(include|use)\s*<|\b(import|surface)\s*\(", plain):
         return ["include, use, import and surface aren't allowed. Use plain OpenSCAD shapes."]
     return []
@@ -307,7 +310,12 @@ def make_design(request, design, model, ai, printer, change=None):
     try:
         print("Designing it. This can take a few minutes...", flush=True)
         for attempt in range(DESIGN_TRIES):
-            words, code = read_reply(ask_ai(ai, "\n\n".join(question)))
+            try:
+                words, code = read_reply(ask_ai(ai, "\n\n".join(question)))
+            except YeetError:
+                if best:  # An earlier try is usable, so don't lose it.
+                    break
+                raise
             if not code:
                 problems = ["There was no ```scad block in the reply."]
             elif not (problems := check_code(code)):
@@ -376,10 +384,14 @@ def refine(request, design, model, wanted_ai, printer, show):
         else:
             try:
                 make_design(request, design, model, find_ai(wanted_ai), printer, change)
+                shown = show()
             except YeetError as e:
+                design.write_text(before[0], "utf-8")
+                model.write_bytes(before[1])
                 print(f"{e}\nYour design hasn't changed.")
                 continue
             older.append(before)
+            continue
         shown = show()
 
 
@@ -395,7 +407,7 @@ def photo_to_model(photo, server, out):
     try:
         with urllib.request.urlopen(request, timeout=1800) as response:
             data = response.read()
-    except (urllib.error.URLError, TimeoutError) as e:
+    except (OSError, http.client.HTTPException) as e:
         raise YeetError(
             f"The Hunyuan3D server at {server} didn't work ({e}). Start it, or make the bust in "
             "MakerLab and pass me the exported STL with --bust."
@@ -459,7 +471,10 @@ def prepare_model(source, out, printer, height=None, up=None, cut=0, turn=0, tid
         raise YeetError(f"Height must be between 2 and {tallest} mm for this printer.")
     if not 0 <= cut <= 80:
         raise YeetError("--cut must be between 0 and 80 percent.")
-    mesh = trimesh.load(source, force="mesh")
+    try:
+        mesh = trimesh.load(source, force="mesh")
+    except Exception as e:  # Each format fails in its own way on a damaged file.
+        raise YeetError(f"I can't read {source.name}. It may be damaged or cut short.") from e
     if not len(mesh.faces):
         raise YeetError(f"{source.name} has no 3D shape in it.")
     mesh.merge_vertices(merge_tex=True, merge_norm=True)
@@ -596,14 +611,14 @@ def find_profiles(slicer):
         home / "Library/Application Support/OrcaSlicer/system/BBL",
         home / ".config/OrcaSlicer/system/BBL",
         Path(os.environ.get("APPDATA", home)) / "OrcaSlicer/system/BBL",
-        # shortcut: 2.5.4 presets from its GitHub, as the app now packs its own; refresh when it updates.
+        # Fetched by install.py, because newer versions of the app pack theirs into one unreadable file.
         HERE / ".orca/BBL",
     ]
     for candidate in candidates:
         if candidate and (Path(candidate) / "machine").is_dir():
             return Path(candidate)
     raise YeetError(
-        "OrcaSlicer's Bambu presets weren't found. Open OrcaSlicer once and add your printer, "
+        "OrcaSlicer's Bambu presets weren't found. Run install.py again to download them, "
         "or set ORCA_PROFILES to its profiles/BBL folder."
     )
 
@@ -799,6 +814,7 @@ class Printer:
                 yield report
 
     def check_ready(self):
+        self.state, self.messages = {}, queue.Queue()  # Forget anything from before now.
         self.send({"pushing": {"sequence_id": "0", "command": "pushall"}})
         for _ in self.reports(20):
             if "gcode_state" in self.state:
@@ -912,7 +928,10 @@ def run(args):
         plate_gcode, md5 = check_sliced(sliced, config)
     else:
         plate_gcode, md5 = check_sliced(sliced, config)
-        show_preview(sliced, preview, stem, printer)
+        try:
+            show_preview(sliced, preview, stem, printer)
+        except (KeyError, YeetError):  # Slicers leave the model out of files made only for printing.
+            print("Warning: no 3D model in this file, so no preview. Check it in your slicer first.")
     if args.dry_run:
         print(f"Dry run, nothing sent. Sliced file: {sliced}")
         return
@@ -931,6 +950,7 @@ def run(args):
             return
         upload(sliced, config)
         if not args.upload_only:
+            printer.check_ready()  # The question may have been on screen for a while.
             printer.start(sliced.name, plate_gcode, md5)
 
 
@@ -967,7 +987,7 @@ def main():
         setup(args) if args.setup else run(args)
     except YeetError as e:
         sys.exit(f"Error: {e}")
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         sys.exit("\nStopped.")
 
 

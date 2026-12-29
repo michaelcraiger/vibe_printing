@@ -1,16 +1,16 @@
-# vibe_printing
+# vibe_printing: describe an object and 3D print it on your Bambu Lab printer
 
-Describe an object, and print it on your Bambu Lab printer.
+Text to 3D print with AI: say what you want, check it in 3D, and print it on a Bambu Lab A1, P1S, P2S or X1.
 
 ```
 ./vibe "a hook that screws under my desk for my headphones"
 ```
 
-An AI designs it, you see it in 3D, and you say what to change ("make it wider", "add my name") until you
+An AI (Claude, Codex, Gemini or a local model) designs it in OpenSCAD, you see it in 3D, and you say what to change ("make it wider", "add my name") until you
 like it. Then it's sliced with OrcaSlicer and sent to the printer over your own network. Nothing is sent
 until you say yes. It can also print models you already have, and make busts of people from photos.
 
-![The 3D preview, showing a phone stand shaped like a sleeping cat](docs/preview.png)
+![3D preview of an AI-designed phone stand shaped like a sleeping cat, ready to print on a Bambu Lab printer](docs/preview.png)
 
 ## Without the terminal
 
@@ -26,8 +26,8 @@ The rest of this page is for using it from the terminal.
 You need Python 3.10 or newer, on a computer on the same network as the printer.
 
 1. Run `python3 install.py` in this folder. It installs the Python packages, and on a Mac with Homebrew
-   it also installs OrcaSlicer and OpenSCAD. Otherwise it links you to the downloads. Open OrcaSlicer
-   once and add your printer.
+   it also installs OrcaSlicer and OpenSCAD. Otherwise it links you to the downloads. It also downloads
+   OrcaSlicer's Bambu presets from its GitHub if your version doesn't include readable ones (needs git).
 2. Have an AI installed and signed in: [Claude Code](https://claude.com/claude-code), Codex or Gemini
    CLI. See "Choosing the AI" for others, including free ones that run on your computer.
 3. On the printer, turn on **LAN Only mode** and **Developer Mode**. This disconnects it from Bambu's
@@ -118,7 +118,7 @@ doesn't cover the UK, EU or South Korea. Without a server, make the bust in
 ## Privacy and safety
 
 - Your descriptions and designs go to the AI you use, unless it runs on your computer. The tool gives
-  Claude no tools, and Codex a read-only sandbox. Designs that try to read files are rejected.
+  Claude no tools, and Codex a read-only sandbox. Gemini CLI runs with your own settings for it. Designs that try to read files are rejected.
 - Photo scans stay on your Mac. Single photos go only to the Hunyuan3D server you choose. The preview
   works offline.
 - `.gitignore` keeps photos, models and prints out of this repo.

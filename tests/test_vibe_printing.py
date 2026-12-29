@@ -176,6 +176,80 @@ def test_start_reports_failure(reports):
         started(reports)
 
 
+def printer_reporting(*reports):
+    """A printer that has these reports waiting and sends each reply in `answers` when asked for its status."""
+    printer = b.Printer(CONFIG)
+    printer.answers, printer.sent = [], []
+
+    def send(message):
+        printer.sent.append(message)
+        if printer.answers:
+            report(printer.answers.pop(0))
+
+    def report(status):
+        printer.messages.put(json.dumps({"print": status}))
+
+    for status in reports:
+        report(status)
+    printer.send = send
+    return printer
+
+
+def test_only_an_idle_printer_with_the_right_nozzle_is_ready():
+    printer = printer_reporting()
+    printer.answers = [{"gcode_state": "IDLE", "nozzle_diameter": "0.4"}]
+    printer.check_ready()
+    for status, problem in (({"gcode_state": "RUNNING"}, "busy"), ({"gcode_state": "IDLE", "nozzle_diameter": "0.6"}, "0.6 mm")):
+        printer.answers = [status]
+        with pytest.raises(b.YeetError, match=problem):
+            printer.check_ready()
+
+
+def test_what_happened_during_the_question_is_not_mistaken_for_the_start():
+    printer = printer_reporting({"gcode_state": "IDLE"}, {"print_error": 7}, {"gcode_state": "RUNNING"})
+    printer.answers = [{"gcode_state": "RUNNING"}]
+    with pytest.raises(b.YeetError, match="busy"):
+        printer.check_ready()
+    assert printer.messages.empty()
+
+
+def test_the_printer_is_checked_again_after_the_yes(tmp_path, monkeypatch):
+    calls = []
+
+    class FakePrinter:
+        def __init__(self, config): pass
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def check_ready(self):
+            calls.append("check")
+            if len(calls) > 2:
+                raise b.YeetError("The printer is busy (RUNNING). Nothing was started.")
+        def start(self, *_): calls.append("start")
+
+    trimesh.creation.box([10, 10, 30]).export(tmp_path / "me.stl")
+    monkeypatch.setattr(b, "load_config", lambda: CONFIG)
+    monkeypatch.setattr(b, "slice_model", lambda model, out, *a, **k: sliced_file(out))
+    monkeypatch.setattr(b, "Printer", FakePrinter)
+    monkeypatch.setattr(b, "upload", lambda *_: calls.append("upload"))
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    with pytest.raises(b.YeetError, match="busy"):
+        b.run(options(tmp_path / "me.stl"))
+    assert calls == ["check", "upload", "check"]
+
+
+def test_a_sliced_file_without_a_model_still_works(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(b, "load_config", lambda: CONFIG)
+    b.run(options(sliced_file(tmp_path / "me.gcode.3mf"), dry_run=True))
+    assert "no preview" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["m.stl", "m.glb", "m.ply"])
+def test_a_damaged_model_is_explained(tmp_path, name):
+    (tmp_path / name).write_bytes(b"\x80\x99 not a model")
+    with pytest.raises(b.YeetError, match=f"can't read {name}"):
+        b.prepare_model(tmp_path / name, tmp_path / "out.stl", "A1")
+
+
 def fake_mac(monkeypatch, scan_result=0, tools=0, build=0):
     """Pretend to be macOS: the 'scanner' writes an OBJ like Object Capture does."""
     calls = []
@@ -293,10 +367,42 @@ def test_a_usable_design_is_kept_with_a_warning(studio, capsys):
     assert "Warning: 1 of its 2 pieces float" in capsys.readouterr().out
 
 
+def test_a_usable_design_survives_the_ai_failing(studio, monkeypatch):
+    replies = [reply("floating();")]
+
+    def ask(*_):
+        if not replies:
+            raise b.YeetError("usage limit reached")
+        return replies.pop()
+
+    monkeypatch.setattr(b, "ask_ai", ask)
+    assert design(studio) == "floating();\n"
+
+
+def test_a_change_that_cannot_be_shown_is_undone(studio, monkeypatch, capsys):
+    scad, stl = studio.folder / "hook.scad", studio.folder / "hook.stl"
+    scad.write_text("old();\n")
+    box(stl)
+    before = stl.read_bytes()
+    studio.replies = [reply("huge();")]
+    monkeypatch.setattr(b, "find_ai", lambda _: ["ai"])
+    answers = iter(["bigger", ""])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+
+    def show():
+        if "huge" in scad.read_text():
+            raise b.YeetError("too big")
+        return True
+
+    assert b.refine("a hook", scad, stl, None, "A1", show)
+    assert scad.read_text() == "old();\n" and stl.read_bytes() == before
+    assert "hasn't changed" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     "code, allowed",
     [('import("/etc/passwd");', False), ("include <x.scad>", False), ("use<x.scad>", False),
-     ('surface("x.png");', False), ('text("import (me)"); // use <this>', True)],
+     ('import /* x */ ("x.stl");', False), ('surface("x.png");', False), ('text("import (me)"); // use <this>', True)],
 )  # fmt: skip
 def test_designs_cant_read_other_files(code, allowed):
     assert (b.check_code(code) == []) == allowed
