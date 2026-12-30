@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Describe anything -> 3D design -> sliced file -> Bambu printer, over your own network.
+"""Describe anything -> 3D design -> sliced file -> Bambu or Flashforge printer, over your own network.
 
 Install:  python3 install.py
 Set up:   ./vibe --setup
@@ -19,7 +19,7 @@ Options:  --dry-run      stop after the preview and slicing, don't contact the p
                          wrong way, or needs some percent sliced off the bottom
 
 A 3D preview opens in your browser first, and nothing is sent until you say yes. The printer must be
-in LAN Only mode with Developer Mode on. Single filament and 0.4 mm nozzle only.
+in LAN Only mode, with Developer Mode on too if it's a Bambu. Single filament and 0.4 mm nozzle only.
 """
 
 import argparse
@@ -53,7 +53,11 @@ if not CONFIG_PATH.exists() and OLD_CONFIG_PATH.exists() and "VIBE_PRINTING_CONF
     CONFIG_PATH = OLD_CONFIG_PATH
 PRINTERS = {  # name -> build height in mm
     "A1": 256, "A1 mini": 180, "P1S": 250, "P2S": 256, "X1": 250, "X1 Carbon": 250, "X1E": 250,
-}
+    "Adventurer 5M": 220, "Adventurer 5M Pro": 220, "AD5X": 220,
+}  # fmt: skip
+# The rest are Bambu Lab's. The number is how the printer itself says which model it is.
+FLASHFORGE = {"Adventurer 5M": 35, "Adventurer 5M Pro": 36, "AD5X": 38}
+ONE_SPOOL = {"Adventurer 5M", "Adventurer 5M Pro"}  # Nothing to switch filament with.
 PLATES = ["Textured PEI Plate", "High Temp Plate", "Cool Plate", "Engineering Plate"]
 PHOTO_TYPES = {".jpg", ".jpeg", ".png", ".webp"}
 SCAN_TYPES = {".jpg", ".jpeg", ".png", ".heic", ".tif", ".tiff"}
@@ -69,10 +73,20 @@ AIS = {
 DESIGN_TRIES = 4
 READY_STATES = {"IDLE", "FINISH", "FAILED"}
 STARTED_STATES = {"PREPARE", "SLICING", "RUNNING"}
+FLASHFORGE_READY = {"ready", "completed", "cancel"}
+FLASHFORGE_STARTED = {"heating", "calibrate_doing", "printing"}
 
 
 class YeetError(Exception):
     """A problem the user can act on; printed without a traceback."""
+
+
+class NoAnswer(YeetError):
+    """The printer didn't reply, so it may or may not have done what it was asked."""
+
+
+def maker(printer):
+    return "Flashforge" if printer in FLASHFORGE else "Bambu Lab"
 
 
 # ---------------------------------------------------------------- setup
@@ -88,15 +102,23 @@ def choose(question, options):
 
 
 SLOTS = ["External spool (no AMS)", "AMS slot 1", "AMS slot 2", "AMS slot 3", "AMS slot 4"]
+AD5X_SLOTS = ["External spool", "Slot 1", "Slot 2", "Slot 3", "Slot 4"]
+
+
+def ask_slot(printer):
+    if printer in ONE_SPOOL:
+        return 0
+    slots = AD5X_SLOTS if printer in FLASHFORGE else SLOTS
+    return slots.index(choose("Filament is in", slots))
 
 
 def ask_setup():
     print("The IP address, serial number and access code are on the printer's screen, in Settings.")
     print("If you don't have them yet, press Enter to skip. You can still design and preview.")
     return {
-        "printer": choose("Printer", list(PRINTERS)),
+        "printer": (printer := choose("Printer", list(PRINTERS))),
         "plate": choose("Build plate fitted", PLATES),
-        "ams_slot": SLOTS.index(choose("Filament is in", SLOTS)),
+        "ams_slot": ask_slot(printer),
         "ip": input("Printer IP address: ").strip(),
         "serial": input("Printer serial number: ").strip().upper(),
         "access_code": getpass.getpass("LAN access code (hidden): ").strip(),
@@ -138,6 +160,10 @@ def setup(args):
         config = {"ams_slot": 0, "hunyuan_url": "http://localhost:8080", **old, **given}
         if missing := [f"--{key}" for key in ("printer", "plate") if key not in config]:
             raise YeetError(f"Also needed: {' and '.join(missing)}.")
+        if config["printer"] in ONE_SPOOL:
+            if args.slot:
+                raise YeetError(f"The {config['printer']} has no filament slots, so use --slot 0.")
+            config["ams_slot"] = 0  # Whatever the last printer used.
         if args.new_code or (config.get("ip") and not config.get("access_code")):
             config["access_code"] = ask_access_code()
     elif sys.stdin.isatty():
@@ -458,7 +484,7 @@ def scan_to_model(photos, out):
 
 
 def plate_size(printer):
-    return 180 if printer == "A1 mini" else 256
+    return 180 if printer == "A1 mini" else 220 if printer in FLASHFORGE else 256
 
 
 def prepare_model(source, out, printer, height=None, up=None, cut=0, turn=0, tidy=False):
@@ -600,25 +626,28 @@ def find_slicer():
     raise YeetError("OrcaSlicer not found. Install it, or set ORCA_SLICER to its full path.")
 
 
-def find_profiles(slicer):
+def find_profiles(slicer, printer="A1"):
     real, home = slicer.resolve(), Path.home()
+    folder = "Flashforge" if printer in FLASHFORGE else "BBL"
+    chosen = os.environ.get("ORCA_PROFILES")
     candidates = [
-        os.environ.get("ORCA_PROFILES"),
-        real.parent / "resources/profiles/BBL",
-        real.parent.parent / "Resources/profiles/BBL",
-        real.parent.parent / "share/OrcaSlicer/profiles/BBL",
+        # It names the Bambu folder. The Flashforge one is next to it.
+        chosen and (Path(chosen).with_name(folder) if printer in FLASHFORGE else chosen),
+        real.parent / "resources/profiles" / folder,
+        real.parent.parent / "Resources/profiles" / folder,
+        real.parent.parent / "share/OrcaSlicer/profiles" / folder,
         # Copies OrcaSlicer makes the first time it is opened.
-        home / "Library/Application Support/OrcaSlicer/system/BBL",
-        home / ".config/OrcaSlicer/system/BBL",
-        Path(os.environ.get("APPDATA", home)) / "OrcaSlicer/system/BBL",
+        home / "Library/Application Support/OrcaSlicer/system" / folder,
+        home / ".config/OrcaSlicer/system" / folder,
+        Path(os.environ.get("APPDATA", home)) / "OrcaSlicer/system" / folder,
         # Fetched by install.py, because newer versions of the app pack theirs into one unreadable file.
-        HERE / ".orca/BBL",
+        HERE / ".orca" / folder,
     ]
     for candidate in candidates:
         if candidate and (Path(candidate) / "machine").is_dir():
             return Path(candidate)
     raise YeetError(
-        "OrcaSlicer's Bambu presets weren't found. Run install.py again to download them, "
+        f"OrcaSlicer's {maker(printer)} presets weren't found. Run install.py again to download them, "
         "or set ORCA_PROFILES to its profiles/BBL folder."
     )
 
@@ -626,7 +655,7 @@ def find_profiles(slicer):
 def find_preset(folder, prefixes, machine):
     """First preset, in order of preference, that OrcaSlicer lists as compatible with the printer."""
     for prefix in prefixes:
-        for path in sorted(folder.glob(f"{prefix} @*.json")):
+        for path in sorted([*folder.glob(f"{prefix}.json"), *folder.glob(f"{prefix} @*.json")]):
             if machine in (json.loads(path.read_text("utf-8")).get("compatible_printers") or []):
                 return path
     raise YeetError(f"No '{prefixes[0]}' preset for {machine}. Update OrcaSlicer.")
@@ -634,14 +663,14 @@ def find_preset(folder, prefixes, machine):
 
 def slice_model(model, out, config, layer, supports, repair, bust=False):
     slicer = find_slicer()
-    profiles = find_profiles(slicer)
-    machine = f"Bambu Lab {config['printer']} 0.4 nozzle"
-    process = find_preset(
-        profiles / "process",
-        [f"{layer}mm {kind}" for kind in ("Optimal", "Fine", "Standard", "High Quality")],
-        machine,
-    )
-    plastic = "Bambu PLA Matte" if bust else "Bambu PLA Basic"
+    printer = config["printer"]
+    profiles = find_profiles(slicer, printer)
+    machine = f"{maker(printer)} {printer} 0.4 {'Nozzle' if printer in ONE_SPOOL else 'nozzle'}"
+    kinds = [f"{layer}mm {kind}" for kind in ("Optimal", "Fine", "Standard", "High Quality")]
+    if printer in FLASHFORGE:
+        kinds.append("0.20mm Standard")  # They don't have a preset for every layer height.
+    process = find_preset(profiles / "process", kinds, machine)
+    plastic = f"{'Flashforge' if printer in FLASHFORGE else 'Bambu'} PLA {'Matte' if bust else 'Basic'}"
     filament = find_preset(profiles / "filament", [plastic], machine)
     command = [
         slicer, "--load-settings", f"{profiles / 'machine' / (machine + '.json')};{process}",
@@ -652,6 +681,7 @@ def slice_model(model, out, config, layer, supports, repair, bust=False):
         "--support-type", "tree(auto)", "--wall-loops", "3",
         "--sparse-infill-density", "12%" if bust else "15%",
         "--seam-position", "back" if bust else "aligned",
+        *([] if process.stem.startswith(layer) else ["--layer-height", layer]),
         *(["--repair"] if repair else []),
         "--slice", "0", "--outputdir", out.parent, "--export-3mf", out.name, model,
     ]  # fmt: skip
@@ -676,7 +706,7 @@ def check_sliced(path, config):
     text = gcode.decode("utf-8", "replace")
     found = dict(re.findall(r"^; (\w+) = (.*?)\r?$", text, re.M))
     wanted = {
-        "printer_model": f"Bambu Lab {config['printer']}",
+        "printer_model": f"{maker(config['printer'])} {config['printer']}",
         "curr_bed_type": config["plate"],
         "nozzle_diameter": "0.4",
     }
@@ -688,7 +718,7 @@ def check_sliced(path, config):
             )
     if len(found.get("filament_type", "").split(";")) != 1:
         raise YeetError(f"{path.name} uses more than one filament, which isn't supported.")
-    duration = re.search(r"total estimated time: (.+?)\s*$", text, re.M)
+    duration = re.search(r"(?:total estimated time:|estimated printing time.*? =) (.+?)\s*$", text, re.M)
     print(f"Sliced OK. Estimated print time: {duration[1] if duration else 'unknown'}")
     return plates[0], hashlib.md5(gcode).hexdigest().upper()
 
@@ -741,6 +771,10 @@ class PrinterFTP(ftplib.FTP_TLS):
 
 def upload(path, config):
     print(f"Uploading {path.name} ({path.stat().st_size / 1e6:.1f} MB)...")
+    if config["printer"] in FLASHFORGE:
+        FlashforgePrinter(config).upload(path)
+        print("Uploaded.")
+        return
     ftp = PrinterFTP(context=printer_tls(), timeout=60)
     try:
         ftp.connect(config["ip"], config.get("ftp_port", 990))
@@ -853,6 +887,139 @@ class Printer:
         )
 
 
+class FlashforgePrinter:
+    """Flashforge's own local interface, the one OrcaSlicer uses: plain HTTP, one request at a time."""
+
+    def __init__(self, config):
+        self.config = config
+        self.spool = None  # What the printer says is in the chosen slot.
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def post(self, path, body, headers, timeout):
+        # Not urllib, which changes the capitals in header names like serialNumber.
+        address = self.config["ip"]
+        link = http.client.HTTPConnection(address, self.config.get("http_port", 8898), timeout=timeout)
+        try:
+            link.request("POST", f"/{path}", body, headers)
+            reply = link.getresponse().read()
+        except (OSError, http.client.HTTPException) as e:
+            raise NoAnswer(
+                f"Can't reach the printer at {address} ({e}). Check it's on, on the same network, "
+                "and in LAN Only mode."
+            ) from e
+        finally:
+            link.close()
+        try:
+            answer = json.loads(reply)
+            code = int(answer["code"])
+        except (ValueError, KeyError, TypeError):
+            raise YeetError(f"The printer sent an answer I don't understand: {reply[:200]!r}") from None
+        if code:
+            said = str(answer.get("message", ""))
+            advice = {
+                -2: "Turn on LAN Only mode on the printer.",
+                1: "Check the serial number." if "SN" in said else "Check the access code.",
+                2: "It's busy. If its screen still shows the last print, close that first.",
+            }.get(code, "Nothing was started.")
+            raise YeetError(f"The printer said no ({said or code}). {advice}")
+        return answer
+
+    def ask(self, path, **details):
+        who = {"serialNumber": self.config["serial"], "checkCode": self.config["access_code"]}
+        body = json.dumps({**who, **details}).encode()
+        return self.post(path, body, {"Content-Type": "application/json"}, 20)
+
+    def detail(self):
+        detail = self.ask("detail").get("detail")
+        if not isinstance(detail, dict) or not detail.get("status"):
+            raise YeetError("Connected, but the printer sent no status.")
+        return detail
+
+    def check_ready(self):
+        detail, printer = self.detail(), self.config["printer"]
+        # The models put (0, 0) in different places, so the wrong one's file could crash the head.
+        if (model := detail.get("pid")) is not None:
+            model = int(model, 16) if isinstance(model, str) else model
+            if model != FLASHFORGE[printer]:
+                name = next((n for n, number in FLASHFORGE.items() if number == model), "a different model")
+                raise YeetError(f"Your setup says {printer}, but this printer is {name}. Run --setup again.")
+        if (state := str(detail["status"]).lower()) not in FLASHFORGE_READY:
+            error = f", error {detail['errorCode']}" if detail.get("errorCode") else ""
+            raise YeetError(f"The printer is busy ({state}{error}). Nothing was started.")
+        nozzle = re.search(r"\d*\.\d+", str(detail.get("nozzleModel") or ""))
+        if nozzle and float(nozzle[0]) != 0.4:
+            raise YeetError(f"The printer has a {nozzle[0]} mm nozzle; this tool needs 0.4 mm.")
+        if slot := self.config.get("ams_slot", 0):
+            self.spool = self.find_spool(detail, slot)
+
+    def find_spool(self, detail, slot):
+        spools = (detail.get("matlStationInfo") or {}).get("slotInfos") or []
+        spool = next((s for s in spools if str(s.get("slotId")) == str(slot)), None)
+        if not spool or str(spool.get("hasFilament")).lower() not in ("true", "1"):
+            raise YeetError(f"The printer says slot {slot} is empty. Load it, or change --slot in --setup.")
+        plastic = str(spool.get("materialName") or "PLA")
+        if "PLA" not in plastic.upper() and plastic.upper() != "SILK":
+            raise YeetError(f"The printer says slot {slot} holds {plastic}, but this tool only prints PLA.")
+        colour = str(spool.get("materialColor") or "")
+        colour = colour if re.fullmatch(r"#[0-9A-Fa-f]{6}", colour) else "#FFFFFF"
+        return {
+            "toolId": 0, "slotId": slot, "materialName": plastic,
+            "toolMaterialColor": colour, "slotMaterialColor": colour,
+        }  # fmt: skip
+
+    @staticmethod
+    def file_name(name):
+        return re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+
+    def upload(self, path):
+        data, edge = path.read_bytes(), f"vibe{os.urandom(16).hex()}"
+        form = (
+            f'--{edge}\r\nContent-Disposition: form-data; name="gcodeFile"; '
+            f'filename="{self.file_name(path.name)}"\r\nContent-Type: application/octet-stream\r\n\r\n'
+        )
+        # Only send it. Starting is separate, so the printer can be checked in between.
+        self.post("uploadGcode", form.encode() + data + f"\r\n--{edge}--\r\n".encode(), {
+            "serialNumber": self.config["serial"], "checkCode": self.config["access_code"],
+            "fileSize": str(len(data)), "printNow": "false", "levelingBeforePrint": "false",
+            "Content-Type": f"multipart/form-data; boundary={edge}",
+        }, 300)  # fmt: skip
+
+    def start(self, name, _plate_gcode, _md5):
+        job = {"fileName": self.file_name(name), "levelingBeforePrint": True}
+        if self.config["printer"] not in ONE_SPOOL:
+            spools = [self.spool] if self.spool else []
+            job |= {
+                "firstLayerInspection": False, "flowCalibration": False, "timeLapseVideo": False,
+                "useMatlStation": bool(spools), "gcodeToolCnt": len(spools), "materialMappings": spools,
+            }  # fmt: skip
+        deadline = time.monotonic() + 90
+        try:
+            self.ask("printGcode", **job)
+        except NoAnswer:
+            pass  # It may have started anyway, so look rather than ask twice.
+        while time.monotonic() < deadline:
+            try:
+                detail = self.detail()
+            except NoAnswer:
+                detail = {}
+            state = str(detail.get("status", "")).lower()
+            if state in FLASHFORGE_STARTED:
+                print("The printer has started. Watch the first layer!")
+                return
+            if state == "error":
+                raise YeetError(f"The printer reported error {detail.get('errorCode') or 'unknown'}.")
+            time.sleep(2)
+        raise YeetError(
+            "The file is on the printer, but it didn't confirm the start. Check its screen before "
+            "trying again."
+        )
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -937,7 +1104,8 @@ def run(args):
         return
     if not (config.get("ip") and config.get("serial") and config.get("access_code")):
         raise YeetError(f"I don't have your printer's details. Run: ./vibe --setup\nSaved: {sliced}")
-    with Printer(config) as printer:
+    connect = FlashforgePrinter if printer in FLASHFORGE else Printer
+    with connect(config) as printer:
         printer.check_ready()
         print(f"Printer is ready, set up for the {config['plate']}.")
         question = (
@@ -974,7 +1142,7 @@ def main():
     details = parser.add_argument_group("setting up without questions (with --setup)")
     details.add_argument("--printer", choices=list(PRINTERS))
     details.add_argument("--plate", choices=PLATES)
-    details.add_argument("--slot", type=int, choices=range(5), help="AMS slot, 0 for no AMS")
+    details.add_argument("--slot", type=int, choices=range(5), help="filament slot (AMS or AD5X), 0 for a single spool")
     details.add_argument("--ip")
     details.add_argument("--serial")
     details.add_argument("--new-code", action="store_true", help="ask for the access code again")

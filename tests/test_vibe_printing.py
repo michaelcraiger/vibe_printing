@@ -4,7 +4,9 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import zipfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import numpy as np
@@ -235,6 +237,179 @@ def test_the_printer_is_checked_again_after_the_yes(tmp_path, monkeypatch):
     with pytest.raises(b.YeetError, match="busy"):
         b.run(options(tmp_path / "me.stl"))
     assert calls == ["check", "upload", "check"]
+
+
+@pytest.mark.parametrize("line", [
+    "; model printing time: 9m 1s; total estimated time: 15m 2s", "; estimated printing time (normal mode) = 15m 2s",
+])  # fmt: skip
+def test_the_print_time_is_shown(tmp_path, capsys, line):
+    b.check_sliced(sliced_file(tmp_path / "ok.gcode.3mf", filament_type=f"PLA\n{line}"), CONFIG)
+    assert "print time: 15m 2s\n" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- Flashforge
+
+
+@pytest.fixture
+def flashforge(monkeypatch):
+    """A printer on this computer that answers like an AD5X, and keeps what it was sent."""
+    spool = {"slotId": 2, "hasFilament": True, "materialName": "PLA", "materialColor": "#00FF00"}
+    printer = argparse.Namespace(
+        detail={"status": "ready", "pid": "0026", "nozzleModel": "0.4mm",
+                "matlStationInfo": {"slotInfos": [spool]}},
+        after_start="heating", refuse={}, silent=set(), asked=[], sent={}, spool=spool,
+    )  # fmt: skip
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            path, body = self.path[1:], self.rfile.read(int(self.headers["Content-Length"]))
+            printer.asked.append(path)
+            if path == "uploadGcode":
+                printer.sent[path] = dict(self.headers.items()), body  # Keeps the capitals.
+                who = dict(self.headers.items())
+            else:
+                who = printer.sent[path] = json.loads(body)
+            answer = {"code": 0, "message": "Success"}
+            if who.get("serialNumber") != "SN1":
+                answer = {"code": 1, "message": "SN is different"}
+            elif who.get("checkCode") != "c":
+                answer = {"code": 1, "message": "Access code is different"}
+            elif path in printer.refuse:
+                answer = {"code": printer.refuse[path], "message": "Sorry"}
+            elif path == "printGcode":
+                printer.detail["status"] = printer.after_start
+            elif path == "detail":
+                answer["detail"] = printer.detail
+            if path in printer.silent:
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(answer).encode())
+
+        def log_message(self, *_): pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, args=[0.01], daemon=True).start()
+    clock = iter(range(0, 10**6, 10))  # So that waiting for a start takes no time.
+    monkeypatch.setattr(b.time, "sleep", lambda _: None)
+    monkeypatch.setattr(b.time, "monotonic", lambda: next(clock))
+    printer.config = {
+        **CONFIG, "printer": "AD5X", "ip": "127.0.0.1", "serial": "SN1", "http_port": server.server_port,
+    }  # fmt: skip
+    yield printer
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_flashforge_prints_after_a_yes(flashforge, tmp_path, monkeypatch):
+    flashforge.detail["status"] = "completed"  # The last print finished.
+    path = sliced_file(tmp_path / 'my "hook".gcode.3mf', printer_model="Flashforge AD5X")
+    monkeypatch.setattr(b, "load_config", lambda: flashforge.config)
+    monkeypatch.setattr("builtins.input", lambda _: "n")
+    b.run(options(path))
+    assert flashforge.asked == ["detail"]
+
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    b.run(options(path))
+    assert flashforge.asked[1:] == ["detail", "uploadGcode", "detail", "printGcode", "detail"]
+    headers, body = flashforge.sent["uploadGcode"]
+    assert headers["printNow"] == "false" and headers["fileSize"] == str(path.stat().st_size)
+    assert path.read_bytes() in body and b'name="gcodeFile"; filename="my_hook_.gcode.3mf"' in body
+    job = flashforge.sent["printGcode"]
+    assert job["fileName"] == "my_hook_.gcode.3mf" and job["levelingBeforePrint"] is True
+    assert job["useMatlStation"] is True and job["gcodeToolCnt"] == 1
+    assert job["materialMappings"] == [{
+        "toolId": 0, "slotId": 2, "materialName": "PLA",
+        "toolMaterialColor": "#00FF00", "slotMaterialColor": "#00FF00",
+    }]  # fmt: skip
+
+
+def test_flashforge_without_slots(flashforge):
+    flashforge.config["ams_slot"] = 0
+    printer = b.FlashforgePrinter(flashforge.config)
+    printer.check_ready()
+    printer.start("me.gcode.3mf", None, None)
+    assert flashforge.sent["printGcode"]["useMatlStation"] is False
+    assert flashforge.sent["printGcode"]["materialMappings"] == []
+    flashforge.config["printer"] = "Adventurer 5M"
+    flashforge.detail |= {"pid": 35, "status": "ready"}
+    printer.check_ready()
+    printer.start("me.gcode.3mf", None, None)
+    assert set(flashforge.sent["printGcode"]) == {
+        "serialNumber", "checkCode", "fileName", "levelingBeforePrint",
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize("detail, spool, config, problem", [
+    ({"status": "printing"}, {}, {}, "busy"),
+    ({"status": "error", "errorCode": "E0088"}, {}, {}, "E0088"),
+    ({"pid": 36}, {}, {}, "is Adventurer 5M Pro"),
+    ({"pid": 99}, {}, {}, "a different model"),
+    ({"nozzleModel": "0.6mm"}, {}, {}, "0.6 mm"),
+    ({}, {"hasFilament": False}, {}, "slot 2 is empty"),
+    ({"matlStationInfo": None}, {}, {}, "slot 2 is empty"),
+    ({}, {"materialName": "PETG"}, {}, "holds PETG"),
+    ({}, {}, {"serial": "SN2"}, "serial number"),
+    ({}, {}, {"access_code": "x"}, "access code"),
+])  # fmt: skip
+def test_a_flashforge_that_isnt_ready_is_explained(flashforge, detail, spool, config, problem):
+    flashforge.spool.update(spool)
+    flashforge.detail.update(detail)
+    with pytest.raises(b.YeetError, match=problem):
+        b.FlashforgePrinter({**flashforge.config, **config}).check_ready()
+
+
+def test_flashforge_lan_mode_off_and_unreachable(flashforge):
+    flashforge.refuse["detail"] = -2
+    with pytest.raises(b.YeetError, match="Turn on LAN Only mode"):
+        b.FlashforgePrinter(flashforge.config).check_ready()
+    with pytest.raises(b.YeetError, match="Can't reach the printer"):
+        b.FlashforgePrinter({**flashforge.config, "http_port": 1}).check_ready()
+
+
+def test_flashforge_start_is_asked_for_once_and_checked(flashforge):
+    printer = b.FlashforgePrinter(flashforge.config)
+    flashforge.silent.add("printGcode")  # It starts, but its reply gets lost.
+    printer.start("me.gcode.3mf", None, None)
+    assert flashforge.asked.count("printGcode") == 1
+    for after_start, problem in (("ready", "didn't confirm"), ("error", "reported error")):
+        flashforge.after_start = after_start
+        with pytest.raises(b.YeetError, match=problem):
+            printer.start("me.gcode.3mf", None, None)
+    flashforge.silent.clear()
+    flashforge.refuse["printGcode"] = 2
+    with pytest.raises(b.YeetError, match="close that first"):
+        printer.start("me.gcode.3mf", None, None)
+
+
+@pytest.mark.parametrize("printer, layer, process, filament, extra", [
+    ("A1", "0.20", "0.20mm Standard @BBL A1", "Bambu PLA Basic @BBL A1", False),
+    ("Adventurer 5M", "0.20", "0.20mm Standard @Flashforge AD5M 0.4 Nozzle", "Flashforge PLA Basic", False),
+    ("Adventurer 5M", "0.16", "0.20mm Standard @Flashforge AD5M 0.4 Nozzle", "Flashforge PLA Basic", True),
+])  # fmt: skip
+def test_each_printer_is_sliced_with_its_own_presets(
+    tmp_path, monkeypatch, printer, layer, process, filament, extra
+):
+    machines = {"A1": "Bambu Lab A1 0.4 nozzle", "Adventurer 5M": "Flashforge Adventurer 5M 0.4 Nozzle"}
+    folder = tmp_path / ("BBL" if printer == "A1" else "Flashforge")
+    for kind, name in (("machine", machines[printer]), ("process", process), ("filament", filament)):
+        (folder / kind).mkdir(parents=True)
+        (folder / kind / f"{name}.json").write_text(json.dumps({"compatible_printers": [machines[printer]]}))
+    commands = []
+
+    def run(command, **_):
+        commands.append(command)
+        (tmp_path / "o.gcode.3mf").touch()
+        return argparse.Namespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setenv("ORCA_PROFILES", str(tmp_path / "BBL"))
+    monkeypatch.setattr(b, "find_slicer", lambda: Path("orca"))
+    monkeypatch.setattr(b.subprocess, "run", run)
+    b.slice_model(tmp_path / "m.stl", tmp_path / "o.gcode.3mf", {**CONFIG, "printer": printer}, layer, True, False)
+    command = commands[0]
+    assert command[2] == f"{folder / 'machine' / machines[printer]}.json;{folder / 'process' / process}.json"
+    assert command[4] == f"{folder / 'filament' / filament}.json"
+    assert (command[command.index("--layer-height") + 1] == layer) if extra else "--layer-height" not in command
 
 
 def test_a_sliced_file_without_a_model_still_works(tmp_path, monkeypatch, capsys):
@@ -543,6 +718,16 @@ def test_setup_from_options_asks_for_the_code_in_a_window(mac, monkeypatch, caps
     assert len(mac) == 1 and b.load_config()["access_code"] == "secret"
     set_up(monkeypatch, "--new-code")
     assert len(mac) == 2
+
+
+def test_setup_of_a_printer_without_slots(mac, monkeypatch):
+    set_up(monkeypatch, "--printer", "P1S", "--plate", "Textured PEI Plate", "--slot", "2")
+    set_up(monkeypatch, "--printer", "AD5X")
+    assert b.load_config()["ams_slot"] == 2
+    set_up(monkeypatch, "--printer", "Adventurer 5M")
+    assert b.load_config()["ams_slot"] == 0
+    with pytest.raises(SystemExit, match="no filament slots"):
+        set_up(monkeypatch, "--slot", "2")
 
 
 def test_setup_without_enough_details_saves_nothing(mac, monkeypatch):

@@ -1,6 +1,7 @@
-# vibe_printing: describe an object and 3D print it on your Bambu Lab printer
+# vibe_printing: describe an object and 3D print it on your Bambu Lab or Flashforge printer
 
-Text to 3D print with AI: say what you want, check it in 3D, and print it on a Bambu Lab A1, P1S, P2S or X1.
+Text to 3D print with AI: say what you want, check it in 3D, and print it on a Bambu Lab A1, P1S, P2S or X1,
+or a Flashforge Adventurer 5M, 5M Pro or AD5X.
 
 ```
 ./vibe "a hook that screws under my desk for my headphones"
@@ -27,11 +28,11 @@ You need Python 3.10 or newer, on a computer on the same network as the printer.
 
 1. Run `python3 install.py` in this folder. It installs the Python packages, and on a Mac with Homebrew
    it also installs OrcaSlicer and OpenSCAD. Otherwise it links you to the downloads. It also downloads
-   OrcaSlicer's Bambu presets from its GitHub if your version doesn't include readable ones (needs git).
+   OrcaSlicer's printer presets from its GitHub if your version doesn't include readable ones (needs git).
 2. Have an AI installed and signed in: [Claude Code](https://claude.com/claude-code), Codex or Gemini
    CLI. See "Choosing the AI" for others, including free ones that run on your computer.
-3. On the printer, turn on **LAN Only mode** and **Developer Mode**. This disconnects it from Bambu's
-   cloud, so expect Bambu Handy to stop working with it until you turn LAN Only mode off.
+3. On the printer, turn on **LAN Only mode**, and on a Bambu also **Developer Mode**. This disconnects it
+   from the maker's cloud, so expect its phone app to stop working with it until you turn LAN Only mode off.
 4. Run `./vibe --setup` and enter your printer's details. You can skip the ones you don't have yet and
    still design things.
 
@@ -112,8 +113,11 @@ doesn't cover the UK, EU or South Korea. Without a server, make the bust in
 
 ## Limits
 
-- A1, A1 mini, P1S, P2S, X1, X1 Carbon and X1E, with a 0.4 mm nozzle.
-- One colour of PLA, with Bambu's PLA Basic settings (PLA Matte for busts).
+- Bambu Lab A1, A1 mini, P1S, P2S, X1, X1 Carbon and X1E, with a 0.4 mm nozzle.
+- Flashforge Adventurer 5M, Adventurer 5M Pro and AD5X, with a 0.4 mm nozzle. Other Flashforge printers
+  aren't supported. This is new and has only been tested against a simulated printer, so stay with the
+  first print.
+- One colour of PLA, with the printer maker's PLA Basic settings (PLA Matte for busts).
 
 ## Privacy and safety
 
@@ -124,8 +128,8 @@ doesn't cover the UK, EU or South Korea. Without a server, make the bust in
 - `.gitignore` keeps photos, models and prints out of this repo.
 - The printer's access code is stored unencrypted in `.vibe_printing.json` in your home folder
   (`.bust2bambu.json` if you set it up before the rename).
-- Bambu printers use self-signed certificates, so the tool can't verify the printer's identity. Use it
-  only on a network you trust.
+- Bambu printers use self-signed certificates, so the tool can't verify the printer's identity. Flashforge
+  printers don't encrypt anything, including the access code. Use either only on a network you trust.
 - Ask before you print someone's face.
 
 ## Tests
