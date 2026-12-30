@@ -3,7 +3,6 @@ manifold3d
 networkx
 numpy
 paho-mqtt>=2.0
-pymeshfix
 scipy
 shapely
 trimesh>=4.0

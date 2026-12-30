@@ -22,6 +22,8 @@ APPS = {  # name -> how to install it on each system, and where to download it b
         "page": "https://openscad.org/downloads.html#snapshots",
     },
 }
+# Bambu's, Flashforge's, and the filaments that Flashforge's build on.
+PRESETS = ["BBL", "Flashforge", "OrcaFilamentLibrary"]
 
 
 def fetch_presets(slicer):
@@ -30,16 +32,18 @@ def fetch_presets(slicer):
     version = re.search(r"OrcaSlicer-(\d+\.\d+\.\d+)", about)
     if not version or not shutil.which("git"):
         return
-    print(f"Downloading the Bambu presets for OrcaSlicer {version[1]}...")
+    print(f"Downloading the printer presets for OrcaSlicer {version[1]}...")
     with tempfile.TemporaryDirectory() as folder:
         clone = ["git", "clone", "--quiet", "--depth=1", "--filter=blob:none", "--sparse", "-c", "advice.detachedHead=false"]
         source = ["--branch", f"v{version[1]}", "https://github.com/OrcaSlicer/OrcaSlicer", folder]
-        pick = ["git", "-C", folder, "sparse-checkout", "set", "resources/profiles/BBL"]
+        wanted = [f"resources/profiles/{name}" for name in PRESETS]
+        pick = ["git", "-C", folder, "sparse-checkout", "set", *wanted]
         if any(subprocess.run(command, check=False).returncode for command in (clone + source, pick)):
             return
         profiles = Path(folder) / "resources/profiles"
-        shutil.copytree(profiles / "BBL", HERE / ".orca/BBL", dirs_exist_ok=True)
-        shutil.copy(profiles / "BBL.json", HERE / ".orca/BBL.json")
+        for name in PRESETS:
+            shutil.copytree(profiles / name, HERE / ".orca" / name, dirs_exist_ok=True)
+            shutil.copy(profiles / f"{name}.json", HERE / f".orca/{name}.json")
 
 
 def main():
@@ -64,9 +68,10 @@ def main():
 
     def ready_slicer():
         slicer = find_slicer()
-        if problem(lambda: find_profiles(slicer)):
+        if any(problem(lambda: find_profiles(slicer, printer)) for printer in ("A1", "AD5X")):
             fetch_presets(slicer)
-        find_profiles(slicer)
+        for printer in ("A1", "AD5X"):
+            find_profiles(slicer, printer)
 
     checks = {"OrcaSlicer": ready_slicer, "OpenSCAD": find_openscad}
     finders = {"OrcaSlicer": find_slicer, "OpenSCAD": find_openscad}

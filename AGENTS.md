@@ -32,13 +32,15 @@ The person may not be used to a terminal, so run the commands for them and expla
    do it. OrcaSlicer has to be opened once and given their printer.
 2. If neither `~/.vibe_printing.json` nor the older `~/.bust2bambu.json` exists (check, but never read
    them), ask which printer and
-   build plate they have, which AMS slot the filament is in, and the printer's IP address and serial
-   number. On the printer, they need **LAN Only mode** and then **Developer Mode** turned on. That cuts it
-   off from Bambu's cloud and the Handy app until they turn it off. Then run, with their answers:
+   build plate they have, which slot the filament is in (AMS, or the AD5X's own slots), and the printer's
+   IP address and serial number. On the printer, they need **LAN Only mode** turned on, and on a Bambu
+   then **Developer Mode** too. That cuts it off from the maker's cloud and phone app until they turn it
+   off. Then run, with their answers:
 
    `./vibe --setup --printer "A1" --plate "Textured PEI Plate" --slot 1 --ip 192.168.1.45 --serial 0123`
 
-   `./vibe --help` lists the allowed values; slot 0 means no AMS. They can leave out `--ip` and
+   `./vibe --help` lists the allowed values; slot 0 means a single spool, which is all an
+   Adventurer 5M or 5M Pro has. They can leave out `--ip` and
    `--serial` for now and still design and preview.
 3. A window opens on their Mac for the access code. Tell them to type it there and **not in the chat**.
    It lets anyone on their network control the printer. If it was wrong or has changed, run
