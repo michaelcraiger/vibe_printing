@@ -7,13 +7,10 @@ Use:      ./vibe "a hook for my headphones"    describe it, look at it, say what
           ./vibe designs/hook.scad             carry on with a design you already have
           ./vibe model.stl                     print a model at its own size (.stl .glb .obj .ply)
           ./vibe file.gcode.3mf                print a file that is already sliced
-Busts:    ./vibe photos/                       folder of 40-80 photos of someone (Mac only)
-          ./vibe face.jpg                      one photo (needs a Hunyuan3D server)
-          ./vibe model.stl --bust              tidy up a model of someone's head
 Options:  --dry-run      stop after the preview and slicing, don't contact the printer
           --ai codex     which AI designs it: claude, codex, gemini, or any command that reads a
                          question and prints an answer, like "ollama run qwen3-coder"
-          --height 80    scale to this height in mm (busts are 120 unless you say)
+          --height 80    scale to this height in mm
           --layer 0.12   finer layers, slower print   --no-supports   --upload-only
           --up y   --turn 90   --cut 20               fix a model that is lying down, facing the
                          wrong way, or needs some percent sliced off the bottom
@@ -40,8 +37,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import webbrowser
 import zipfile
 from pathlib import Path
@@ -59,9 +54,6 @@ PRINTERS = {  # name -> build height in mm
 FLASHFORGE = {"Adventurer 5M": 35, "Adventurer 5M Pro": 36, "AD5X": 38}
 ONE_SPOOL = {"Adventurer 5M", "Adventurer 5M Pro"}  # Nothing to switch filament with.
 PLATES = ["Textured PEI Plate", "High Temp Plate", "Cool Plate", "Engineering Plate"]
-PHOTO_TYPES = {".jpg", ".jpeg", ".png", ".webp"}
-SCAN_TYPES = {".jpg", ".jpeg", ".png", ".heic", ".tif", ".tiff"}
-MIN_SCAN_PHOTOS = 20
 MODEL_TYPES = {".stl", ".glb", ".obj", ".ply"}
 # Each of these reads the question from its input and prints the answer. Claude gets no tools and Codex
 # can't change anything; Gemini CLI has no equivalent option, so it runs with its own settings.
@@ -122,8 +114,6 @@ def ask_setup():
         "ip": input("Printer IP address: ").strip(),
         "serial": input("Printer serial number: ").strip().upper(),
         "access_code": getpass.getpass("LAN access code (hidden): ").strip(),
-        "hunyuan_url": input("Hunyuan3D server, only for busts from one photo (Enter to skip): ")
-        .strip() or "http://localhost:8080",
         "ai": input("AI to design with (Enter to use Claude, Codex or Gemini, if installed): ").strip(),
     }  # fmt: skip
 
@@ -157,7 +147,7 @@ def setup(args):
     if given or args.new_code:
         # Set up from options (by a coding agent, say). Whatever isn't given stays as it was.
         old = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {}
-        config = {"ams_slot": 0, "hunyuan_url": "http://localhost:8080", **old, **given}
+        config = {"ams_slot": 0, **old, **given}
         if missing := [f"--{key}" for key in ("printer", "plate") if key not in config]:
             raise YeetError(f"Also needed: {' and '.join(missing)}.")
         if config["printer"] in ONE_SPOOL:
@@ -421,65 +411,6 @@ def refine(request, design, model, wanted_ai, printer, show):
         shown = show()
 
 
-# ---------------------------------------------------------------- photo -> model
-
-
-def photo_to_model(photo, server, out):
-    print(f"Making a 3D model from {photo.name}. This can take several minutes...")
-    body = json.dumps({"image": base64.b64encode(photo.read_bytes()).decode()}).encode()
-    request = urllib.request.Request(
-        server.rstrip("/") + "/generate", body, {"Content-Type": "application/json"}
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=1800) as response:
-            data = response.read()
-    except (OSError, http.client.HTTPException) as e:
-        raise YeetError(
-            f"The Hunyuan3D server at {server} didn't work ({e}). Start it, or make the bust in "
-            "MakerLab and pass me the exported STL with --bust."
-        ) from e
-    if data[:4] != b"glTF":
-        raise YeetError(f"The Hunyuan3D server didn't return a model: {data[:200]!r}")
-    out.write_bytes(data)
-    return out
-
-
-def scan_to_model(photos, out):
-    """Many photos -> model, with the Object Capture engine built into macOS."""
-    if sys.platform != "darwin":
-        raise YeetError("Scanning from a folder of photos only works on a Mac.")
-    count = sum(p.suffix.lower() in SCAN_TYPES for p in photos.iterdir())
-    if count < MIN_SCAN_PHOTOS:
-        raise YeetError(
-            f"Found {count} photos in {photos}. A scan needs at least {MIN_SCAN_PHOTOS}, "
-            "and 40-80 works best."
-        )
-    if subprocess.run(["xcode-select", "-p"], capture_output=True).returncode:
-        raise YeetError(
-            "Apple's command line tools are missing. Run: xcode-select --install  "
-            "then try again once they've installed."
-        )
-    out.mkdir(parents=True, exist_ok=True)
-    for old in out.glob("*.obj"):
-        old.unlink()
-    with tempfile.TemporaryDirectory() as folder:
-        program = Path(folder) / "scan"
-        source = HERE / "scan.swift"
-        built = subprocess.run(
-            ["xcrun", "swiftc", "-O", source, "-o", program], capture_output=True, text=True
-        )
-        if built.returncode:
-            raise YeetError(f"Couldn't build the scanner:\n{built.stderr[-2000:]}")
-        print(f"Building a 3D model from {count} photos. This can take a while...", flush=True)
-        if subprocess.run([program, photos, out]).returncode:
-            raise YeetError("The scan didn't work. See the message above.")
-    models = sorted(out.glob("*.obj"))
-    if not models:
-        raise YeetError(f"The scan finished, but there's no .obj file in {out}.")
-    print(f"To change the bust without scanning again, use this file with --bust --up y: {models[0]}")
-    return models[0]
-
-
 # ---------------------------------------------------------------- model -> printable model
 
 
@@ -487,8 +418,8 @@ def plate_size(printer):
     return 180 if printer == "A1 mini" else 220 if printer in FLASHFORGE else 256
 
 
-def prepare_model(source, out, printer, height=None, up=None, cut=0, turn=0, tidy=False):
-    """Stand a model up on the plate. Tidying (for busts) also drops specks and closes holes."""
+def prepare_model(source, out, printer, height=None, up=None, cut=0, turn=0):
+    """Stand a model up on the plate. Returns whether it is a closed shape."""
     import numpy as np
     import trimesh
 
@@ -510,20 +441,7 @@ def prepare_model(source, out, printer, height=None, up=None, cut=0, turn=0, tid
         mesh.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
     mesh.apply_transform(trimesh.transformations.rotation_matrix(np.radians(turn), [0, 0, 1]))
 
-    pieces = mesh.split(only_watertight=False) if tidy else []
-    if len(pieces) > 1:
-        biggest = max(len(p.faces) for p in pieces)
-        kept = [p for p in pieces if len(p.faces) >= 0.02 * biggest]
-        print(f"Removed {len(pieces) - len(kept)} floating specks.")
-        mesh = trimesh.util.concatenate(kept)
-
-    if tidy and not mesh.is_watertight:
-        mesh = close_holes(mesh)
-    if tidy:
-        trimesh.repair.fix_normals(mesh)
-
     if cut and mesh.is_watertight:
-        # AI busts have ragged bottoms. Losing the lowest few percent gives a flat face to stand on.
         bottom, top = mesh.bounds[:, 2]
         mesh = trimesh.intersections.slice_mesh_plane(
             mesh,
@@ -533,7 +451,7 @@ def prepare_model(source, out, printer, height=None, up=None, cut=0, turn=0, tid
             engine="manifold",
         )
     elif cut:
-        print("Warning: the model has holes I couldn't close, so I left its base alone.")
+        print("Warning: the model has holes in it, so I left its base alone.")
 
     if height:
         mesh.apply_scale(height / mesh.extents[2])
@@ -552,23 +470,6 @@ def prepare_model(source, out, printer, height=None, up=None, cut=0, turn=0, tid
     mesh.export(out)
     print("Size: {:.0f} x {:.0f} x {:.0f} mm".format(*mesh.extents))
     return mesh.is_watertight
-
-
-def close_holes(mesh):
-    """Scans are open underneath, and AI models often have gaps. Printing needs a closed shape."""
-    import numpy as np
-    import pymeshfix
-    import trimesh
-
-    points, faces = pymeshfix.clean_from_arrays(
-        np.ascontiguousarray(mesh.vertices, np.float64), np.ascontiguousarray(mesh.faces, np.int32)
-    )
-    fixed = trimesh.Trimesh(points, faces)
-    # If the repair lost a real part of the model, keep the original.
-    if not len(faces) or any(fixed.extents < 0.9 * mesh.extents) or not fixed.is_watertight:
-        return mesh
-    print("Closed the holes in the model.")
-    return fixed
 
 
 # ---------------------------------------------------------------- preview
@@ -661,7 +562,7 @@ def find_preset(folder, prefixes, machine):
     raise YeetError(f"No '{prefixes[0]}' preset for {machine}. Update OrcaSlicer.")
 
 
-def slice_model(model, out, config, layer, supports, repair, bust=False):
+def slice_model(model, out, config, layer, supports, repair):
     slicer = find_slicer()
     printer = config["printer"]
     profiles = find_profiles(slicer, printer)
@@ -670,17 +571,16 @@ def slice_model(model, out, config, layer, supports, repair, bust=False):
     if printer in FLASHFORGE:
         kinds.append("0.20mm Standard")  # They don't have a preset for every layer height.
     process = find_preset(profiles / "process", kinds, machine)
-    plastic = f"{'Flashforge' if printer in FLASHFORGE else 'Bambu'} PLA {'Matte' if bust else 'Basic'}"
+    plastic = f"{'Flashforge' if printer in FLASHFORGE else 'Bambu'} PLA Basic"
     filament = find_preset(profiles / "filament", [plastic], machine)
     command = [
         slicer, "--load-settings", f"{profiles / 'machine' / (machine + '.json')};{process}",
         "--load-filaments", filament, "--orient", "0", "--arrange", "1",
-        # Don't let it turn the model: a bust's seam goes at the back, away from the face.
+        # Don't let it turn the model: it should print the way the preview showed it.
         "--allow-rotations=0", "--align-to-y-axis=0",
         "--curr-bed-type", config["plate"], f"--enable-support={int(supports)}",
         "--support-type", "tree(auto)", "--wall-loops", "3",
-        "--sparse-infill-density", "12%" if bust else "15%",
-        "--seam-position", "back" if bust else "aligned",
+        "--sparse-infill-density", "15%", "--seam-position", "aligned",
         *([] if process.stem.startswith(layer) else ["--layer-height", layer]),
         *(["--repair"] if repair else []),
         "--slice", "0", "--outputdir", out.parent, "--export-3mf", out.name, model,
@@ -1035,7 +935,7 @@ def run(args):
     if exists:
         source = source.resolve()
     elif len(args.what) == 1 and re.fullmatch(r"\S*[/\\]\S*|\S+\.\w{2,4}", request):
-        raise YeetError(f"No such file or folder: {request}")
+        raise YeetError(f"No such file: {request}")
     else:
         ai = find_ai(wanted_ai)
         find_openscad()
@@ -1043,26 +943,16 @@ def run(args):
 
     kind = source.suffix.lower()
     already_sliced = source.name.lower().endswith(".gcode.3mf")
-    if exists and not source.is_dir() and not already_sliced:
-        if kind not in PHOTO_TYPES | MODEL_TYPES | {".scad"}:
-            raise YeetError(f"I can't use {kind or 'that'} files. Try .scad, .stl, .glb or .jpg.")
+    if exists and not already_sliced and kind not in MODEL_TYPES | {".scad"}:
+        raise YeetError(f"I can't use {source.name}. Try a .scad, .stl, .glb, .obj or .ply file.")
     stem = re.sub(r"[^A-Za-z0-9_-]+", "_", source.name.split(".")[0]).strip("_")[:40] or "model"
     sliced, work = source, source.parent / f"{stem}_print"
     preview = work / f"{stem}_preview.html"
     work.mkdir(exist_ok=True)
 
     if not already_sliced:
-        ready, up = work / f"{stem}_ready.stl", args.up
-        bust = args.bust or source.is_dir() or kind in PHOTO_TYPES
-        height, cut = args.height, args.cut
-        if bust:
-            height, cut = height or 120, 3 if cut is None else cut
-        model = source
-        if source.is_dir():
-            model, up = scan_to_model(source, work / "scan"), up or "y"
-        elif kind in PHOTO_TYPES:
-            model = photo_to_model(source, config["hunyuan_url"], work / f"{stem}.glb")
-        elif kind == ".scad":
+        ready, model = work / f"{stem}_ready.stl", source
+        if kind == ".scad":
             model = work / f"{stem}.stl"
             if not exists:
                 try:
@@ -1080,7 +970,7 @@ def run(args):
                     print(f"Warning: {problem}")
 
         def show():
-            closed = prepare_model(model, ready, printer, height, up, cut or 0, args.turn, bust)
+            closed = prepare_model(model, ready, printer, args.height, args.up, args.cut, args.turn)
             show_preview(ready, preview, stem, printer)
             return closed
 
@@ -1090,8 +980,7 @@ def run(args):
         else:
             closed = show()
         sliced = work / f"{stem}.gcode.3mf"
-        layer = args.layer or ("0.16" if bust else "0.20")
-        slice_model(ready, sliced, config, layer, not args.no_supports, not closed, bust)
+        slice_model(ready, sliced, config, args.layer, not args.no_supports, not closed)
         plate_gcode, md5 = check_sliced(sliced, config)
     else:
         plate_gcode, md5 = check_sliced(sliced, config)
@@ -1126,14 +1015,13 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("what", nargs="*", help="a description, or a file or folder")
+    parser.add_argument("what", nargs="*", help="a description, or a file")
     parser.add_argument("--setup", action="store_true")
     parser.add_argument("--ai", help="which AI designs it")
-    parser.add_argument("--bust", action="store_true", help="the model is someone's head")
     parser.add_argument("--height", type=float, help="scale to this height in mm")
-    parser.add_argument("--layer", choices=["0.12", "0.16", "0.20"])
+    parser.add_argument("--layer", choices=["0.12", "0.16", "0.20"], default="0.20")
     parser.add_argument("--up", choices=["y", "z"], help="which way is up in the model")
-    parser.add_argument("--cut", type=float, help="percent to slice off the bottom")
+    parser.add_argument("--cut", type=float, default=0, help="percent to slice off the bottom")
     parser.add_argument("--turn", type=float, default=0, help="degrees to turn the model")
     parser.add_argument("--no-supports", action="store_true")
     parser.add_argument("--dry-run", action="store_true")

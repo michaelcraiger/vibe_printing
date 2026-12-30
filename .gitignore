@@ -7,7 +7,7 @@ __pycache__/
 .vibe_printing.json
 .bust2bambu.json
 
-# People's faces, and files made from them
+# Photos, models and prints
 *_print/
 *.jpg
 *.jpeg

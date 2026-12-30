@@ -18,7 +18,7 @@ import vibe_printing as b
 
 CONFIG = {
     "printer": "A1", "plate": "Textured PEI Plate", "ams_slot": 2, "ip": "x", "serial": "S",
-    "access_code": "c", "hunyuan_url": "http://x",
+    "access_code": "c",
 }  # fmt: skip
 
 
@@ -31,8 +31,8 @@ def opened(monkeypatch):
 
 def options(*what, **changes):
     return argparse.Namespace(**{
-        "what": [str(w) for w in what], "ai": None, "bust": False, "height": None, "up": None,
-        "layer": None, "no_supports": False, "cut": None, "turn": 0, "dry_run": False,
+        "what": [str(w) for w in what], "ai": None, "height": None, "up": None,
+        "layer": "0.20", "no_supports": False, "cut": 0, "turn": 0, "dry_run": False,
         "upload_only": False, "yes": False, **changes,
     })  # fmt: skip
 
@@ -47,16 +47,12 @@ def sliced_file(path, **changes):
     return path
 
 
-def test_glb_is_stood_up_scaled_cleaned_and_given_a_flat_base(tmp_path):
-    bust = trimesh.creation.icosphere(subdivisions=3)
-    bust.apply_scale([0.5, 2, 0.7])  # GLB: tallest along Y
-    speck = trimesh.creation.icosphere(subdivisions=0, radius=0.01)
-    speck.apply_translation([5, 5, 5])
-    trimesh.util.concatenate([bust, speck]).export(tmp_path / "in.glb")
+def test_glb_is_stood_up_scaled_and_given_a_flat_base(tmp_path):
+    egg = trimesh.creation.icosphere(subdivisions=3)
+    egg.apply_scale([0.5, 2, 0.7])  # GLB: tallest along Y
+    egg.export(tmp_path / "in.glb")
 
-    assert b.prepare_model(
-        tmp_path / "in.glb", tmp_path / "out.stl", "A1", 120, cut=3, tidy=True
-    )
+    assert b.prepare_model(tmp_path / "in.glb", tmp_path / "out.stl", "A1", 120, cut=3)
 
     out = trimesh.load(tmp_path / "out.stl")
     assert out.is_watertight
@@ -65,27 +61,13 @@ def test_glb_is_stood_up_scaled_cleaned_and_given_a_flat_base(tmp_path):
     assert out.area_faces[on_plate].sum() > 100
 
 
-def scanned_person(path):
-    """Like a real scan: Y-up, rough, open underneath, with a hole in the hair. Nose faces +Z."""
+@pytest.mark.parametrize("turn, axis, side", [(0, 1, -1), (90, 0, 1), (180, 1, 1)])
+def test_a_model_is_stood_up_cut_and_turned(tmp_path, turn, axis, side):
     body = trimesh.creation.icosphere(subdivisions=5)
     body.apply_scale([0.12, 0.3, 0.1])
-    body.vertices[body.vertices[:, 2] > 0.095] *= 1.15  # nose
-    body.vertices += np.random.default_rng(0).normal(scale=0.0004, size=body.vertices.shape)
-    middle = body.triangles_center
-    keep = (middle[:, 1] > -0.2) & (np.linalg.norm(middle - [0, 0.28, -0.03], axis=1) > 0.02)
-    body.update_faces(keep)
-    body.remove_unreferenced_vertices()
-    assert not body.is_watertight
-    body.export(path)
-    return path
-
-
-@pytest.mark.parametrize("turn, axis, side", [(0, 1, -1), (90, 0, 1), (180, 1, 1)])
-def test_open_scan_is_closed_cut_and_turned(tmp_path, turn, axis, side):
-    scan = scanned_person(tmp_path / "scan.obj")
-    assert b.prepare_model(
-        scan, tmp_path / "out.stl", "A1", 150, up="y", cut=15, turn=turn, tidy=True
-    )
+    body.vertices[body.vertices[:, 2] > 0.095] *= 1.5  # A nose on the front, which is +Z when Y is up.
+    body.export(tmp_path / "in.obj")
+    assert b.prepare_model(tmp_path / "in.obj", tmp_path / "out.stl", "A1", 150, up="y", cut=15, turn=turn)
     out = trimesh.load(tmp_path / "out.stl")
     assert out.is_watertight and out.extents[2] == pytest.approx(150, abs=0.01)
     on_plate = abs(out.triangles[:, :, 2]).max(axis=1) < 1e-3
@@ -93,6 +75,24 @@ def test_open_scan_is_closed_cut_and_turned(tmp_path, turn, axis, side):
     out.apply_translation(-out.center_mass)
     nose = out.vertices[np.argmax(np.abs(out.vertices[:, axis]))]
     assert np.sign(nose[axis]) == side
+
+
+def test_a_model_with_holes_keeps_its_base(tmp_path, capsys):
+    bowl = trimesh.creation.icosphere(subdivisions=3, radius=20)
+    bowl.update_faces(bowl.triangles_center[:, 2] < 10)
+    bowl.export(tmp_path / "in.stl")
+    assert not b.prepare_model(tmp_path / "in.stl", tmp_path / "out.stl", "A1", cut=20)
+    assert "left its base alone" in capsys.readouterr().out
+
+
+def test_photos_and_folders_are_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "load_config", lambda: CONFIG)
+    (tmp_path / "me").mkdir()
+    (tmp_path / "me.jpg").touch()
+    for name in ("me", "me.jpg"):
+        with pytest.raises(b.YeetError, match=f"can't use {name}. Try"):
+            b.run(options(tmp_path / name))
+    assert not list(tmp_path.glob("*_print"))
 
 
 def test_too_tall_for_the_printer_is_refused(tmp_path):
@@ -425,47 +425,6 @@ def test_a_damaged_model_is_explained(tmp_path, name):
         b.prepare_model(tmp_path / name, tmp_path / "out.stl", "A1")
 
 
-def fake_mac(monkeypatch, scan_result=0, tools=0, build=0):
-    """Pretend to be macOS: the 'scanner' writes an OBJ like Object Capture does."""
-    calls = []
-
-    def run(command, **_):
-        calls.append([str(c) for c in command])
-        code = {"xcode-select": tools, "xcrun": build}.get(calls[-1][0], scan_result)
-        if calls[-1][0] not in ("xcode-select", "xcrun") and code == 0:
-            scanned_person(Path(calls[-1][2]) / "baked_mesh.obj")
-        return argparse.Namespace(returncode=code, stdout="", stderr="oops")
-
-    monkeypatch.setattr(b.sys, "platform", "darwin")
-    monkeypatch.setattr(b.subprocess, "run", run)
-    return calls
-
-
-def photo_folder(tmp_path, count):
-    (tmp_path / "me").mkdir()
-    for i in range(count):
-        (tmp_path / "me" / f"{i}.HEIC").touch()
-    return tmp_path / "me"
-
-
-def test_folder_of_photos_is_scanned(tmp_path, monkeypatch):
-    calls = fake_mac(monkeypatch)
-    photos = photo_folder(tmp_path, 40)
-    assert b.scan_to_model(photos, tmp_path / "o").name == "baked_mesh.obj"
-    assert calls[-1][1:] == [str(photos), str(tmp_path / "o")]
-
-
-@pytest.mark.parametrize(
-    "count, problem, message",
-    [(5, {}, "Found 5"), (40, {"tools": 2}, "xcode-select --install"),
-     (40, {"build": 1}, "oops"), (40, {"scan_result": 1}, "didn't work")],
-)  # fmt: skip
-def test_scan_problems_are_explained(tmp_path, monkeypatch, count, problem, message):
-    fake_mac(monkeypatch, **problem)
-    with pytest.raises(b.YeetError, match=message):
-        b.scan_to_model(photo_folder(tmp_path, count), tmp_path / "o")
-
-
 # ---------------------------------------------------------------- objects from a description
 
 
@@ -637,7 +596,7 @@ def test_describe_refine_undo_and_slice(studio, monkeypatch, opened):
 
 def test_a_mistyped_file_name_is_not_designed(monkeypatch):
     monkeypatch.setattr(b, "load_config", lambda: CONFIG)
-    for name in ("hook.stl", "designs/hook.scad", "~/face.jpg"):
+    for name in ("hook.stl", "designs/hook.scad", "~/hook.glb"):
         with pytest.raises(b.YeetError, match="No such file"):
             b.run(options(name))
 
